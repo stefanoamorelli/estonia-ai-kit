@@ -15,7 +15,7 @@ import (
 	"github.com/stefanoamorelli/estonia-ai-kit/cli/emta/auth"
 )
 
-const baseURL = "https://maasikas.emta.ee"
+var baseURL = "https://maasikas.emta.ee"
 
 type Client struct {
 	session     *auth.Session
@@ -35,11 +35,21 @@ type Principal struct {
 }
 
 // ensureSession establishes a TSD session using saved cookies.
-// If TSD redirects to WFM for principal selection, it selects the
-// configured principal and follows the validate redirect.
+// It selects the configured principal in WFM before opening TSD. If TSD still
+// redirects to WFM for principal selection, it follows the validate redirect.
 func (c *Client) ensureSession() error {
 	if c.initialized {
 		return nil
+	}
+
+	// TSD answers 500 until the principal is selected in WFM, and no longer
+	// redirects there to ask for it.
+	principalSet := false
+	if c.session.PrincipalID != 0 {
+		if err := c.setPrincipalWithToken(c.session.PrincipalID); err != nil {
+			fmt.Printf("Warning: principal selection returned: %v\n", err)
+		}
+		principalSet = true
 	}
 
 	year := strconv.Itoa(time.Now().Year())
@@ -85,6 +95,9 @@ func (c *Client) ensureSession() error {
 
 	// Direct access worked
 	if !wfmRedirect && strings.Contains(finalURL, "/tsd2/") {
+		if resp.StatusCode < 200 || resp.StatusCode > 299 {
+			return fmt.Errorf("TSD returned status %d at %s", resp.StatusCode, resp.Request.URL.Host+resp.Request.URL.Path)
+		}
 		c.initialized = true
 		return nil
 	}
@@ -97,9 +110,11 @@ func (c *Client) ensureSession() error {
 	fmt.Println("Setting up TSD session...")
 
 	// Select principal using Bearer token
-	if err := c.setPrincipalWithToken(c.session.PrincipalID); err != nil {
-		// 409 might mean we need to try a different approach
-		fmt.Printf("Warning: principal selection returned: %v\n", err)
+	if !principalSet {
+		if err := c.setPrincipalWithToken(c.session.PrincipalID); err != nil {
+			// 409 might mean we need to try a different approach
+			fmt.Printf("Warning: principal selection returned: %v\n", err)
+		}
 	}
 
 	// Follow the WFM validate redirect to establish TSD session
@@ -134,7 +149,8 @@ func (c *Client) setPrincipalWithToken(principalID int) error {
 	io.ReadAll(resp.Body)
 	resp.Body.Close()
 
-	if resp.StatusCode != http.StatusOK {
+	// 409 means the principal is already selected for this session.
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusConflict {
 		return fmt.Errorf("setting principal failed: status %d", resp.StatusCode)
 	}
 	return nil
