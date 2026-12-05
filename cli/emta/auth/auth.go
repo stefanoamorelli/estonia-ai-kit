@@ -13,6 +13,7 @@ import (
 	"time"
 
 	qrterminal "github.com/mdp/qrterminal/v3"
+	"golang.org/x/net/html"
 	"golang.org/x/net/publicsuffix"
 )
 
@@ -22,6 +23,11 @@ const (
 
 	pollInterval = 1 * time.Second
 	pollTimeout  = 2 * time.Minute
+
+	// defaultAcceptLanguage is required by the EMTA login endpoint: without
+	// an Accept-Language header it answers with an "invalid auth request"
+	// error page instead of the login page.
+	defaultAcceptLanguage = "en"
 )
 
 // Session holds the authenticated state after a successful login.
@@ -75,6 +81,38 @@ func RenderQR(link string) error {
 	return nil
 }
 
+// acceptLanguageTransport adds an Accept-Language header to every outgoing
+// request that does not already carry one, including redirect hops.
+type acceptLanguageTransport struct {
+	base http.RoundTripper
+}
+
+func (t acceptLanguageTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.Header.Get("Accept-Language") == "" {
+		req = req.Clone(req.Context())
+		req.Header.Set("Accept-Language", defaultAcceptLanguage)
+	}
+	return t.base.RoundTrip(req)
+}
+
+// newHTTPClient builds an *http.Client with a cookie jar that follows
+// redirects and sends Accept-Language on every request.
+func newHTTPClient(jar http.CookieJar) *http.Client {
+	return &http.Client{
+		Jar:       jar,
+		Timeout:   30 * time.Second,
+		Transport: acceptLanguageTransport{base: http.DefaultTransport},
+		// The OIDC redirect chain (GovSSO -> TARA -> EMTA) can exceed Go's
+		// default limit of 10 redirects, so we allow up to 20.
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 20 {
+				return fmt.Errorf("stopped after %d redirects", len(via))
+			}
+			return nil
+		},
+	}
+}
+
 // newAuthClient builds an *http.Client with a persistent cookie jar that
 // follows redirects (the default behaviour). The jar is critical because
 // the OIDC redirect chain deposits session cookies that later requests need.
@@ -83,18 +121,72 @@ func newAuthClient() (*http.Client, error) {
 	if err != nil {
 		return nil, fmt.Errorf("creating cookie jar: %w", err)
 	}
-	return &http.Client{
-		Jar:     jar,
-		Timeout: 30 * time.Second,
-		// The OIDC redirect chain (TARA -> EMTA) can exceed Go's default
-		// limit of 10 redirects, so we allow up to 20.
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) >= 20 {
-				return fmt.Errorf("stopped after %d redirects", len(via))
+	return newHTTPClient(jar), nil
+}
+
+// extractProviderForm finds the login provider form on the EMTA login page
+// (a form whose action is "provider=<name>", for example provider=govsso.client)
+// and returns its absolute action URL and the hidden authst value.
+func extractProviderForm(page []byte, pageURL *url.URL) (action, authst string, err error) {
+	doc, err := html.Parse(strings.NewReader(string(page)))
+	if err != nil {
+		return "", "", fmt.Errorf("parsing login page: %w", err)
+	}
+
+	var find func(n *html.Node) (string, string, bool)
+	find = func(n *html.Node) (string, string, bool) {
+		if n.Type == html.ElementNode && n.Data == "form" {
+			if a := attr(n, "action"); strings.HasPrefix(strings.TrimSpace(a), "provider=") {
+				if v := hiddenInputValue(n, "authst"); v != "" {
+					return strings.TrimSpace(a), v, true
+				}
 			}
-			return nil
-		},
-	}, nil
+		}
+		for c := n.FirstChild; c != nil; c = c.NextSibling {
+			if a, v, ok := find(c); ok {
+				return a, v, true
+			}
+		}
+		return "", "", false
+	}
+
+	rawAction, authst, ok := find(doc)
+	if !ok {
+		return "", "", fmt.Errorf("no provider login form with an authst value found on login page")
+	}
+	resolved, err := pageURL.Parse(rawAction)
+	if err != nil {
+		return "", "", fmt.Errorf("resolving provider form action: %w", err)
+	}
+	return resolved.String(), authst, nil
+}
+
+func attr(n *html.Node, key string) string {
+	for _, a := range n.Attr {
+		if a.Key == key {
+			return a.Val
+		}
+	}
+	return ""
+}
+
+// hiddenInputValue returns the value of the first <input name=name> under n.
+func hiddenInputValue(n *html.Node, name string) string {
+	if n.Type == html.ElementNode && n.Data == "input" && attr(n, "name") == name {
+		return attr(n, "value")
+	}
+	for c := n.FirstChild; c != nil; c = c.NextSibling {
+		if v := hiddenInputValue(c, name); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+// hostPath renders a URL as host + path only, so errors never leak query
+// strings (which carry state and tokens).
+func hostPath(u *url.URL) string {
+	return u.Host + u.Path
 }
 
 // Login performs Smart-ID QR code authentication and returns an authenticated
@@ -121,38 +213,34 @@ func Login(renderQR func(deviceLink string) error) (*Session, error) {
 		return nil, fmt.Errorf("reading login page: %w", err)
 	}
 
-	finalURL := resp.Request.URL.String()
+	finalURL := resp.Request.URL
 
 	// The redirect chain lands on the EMTA login page at /v1/login?authst=...
-	// We need to POST the Smart-ID provider form (with the authst token) to
-	// get redirected to TARA.
-	if strings.Contains(finalURL, "maasikas.emta.ee/v1/login") {
-		// Extract the authst hidden field from the Smart-ID form
-		authstRe := regexp.MustCompile(`action="provider=tara\.smartid"[^>]*>[\s\S]*?name="authst"\s+value="([^"]+)"`)
-		authst := ""
-		if m := authstRe.FindSubmatch(body); m != nil {
-			authst = string(m[1])
+	// We POST its provider form (GovSSO at the time of writing) with the
+	// authst token to be redirected on to TARA.
+	if finalURL.Host == "maasikas.emta.ee" && strings.HasPrefix(finalURL.Path, "/v1/login") {
+		providerURL, authst, err := extractProviderForm(body, finalURL)
+		if err != nil {
+			return nil, err
 		}
 
-		smartIDURL := baseURL + "/v1/provider=tara.smartid"
-
 		fmt.Println("Redirecting to Smart-ID via TARA...")
-		resp, err = client.PostForm(smartIDURL, url.Values{
+		resp, err = client.PostForm(providerURL, url.Values{
 			"authst": {authst},
 		})
 		if err != nil {
-			return nil, fmt.Errorf("posting to Smart-ID provider: %w", err)
+			return nil, fmt.Errorf("posting to login provider: %w", err)
 		}
 		body, err = io.ReadAll(resp.Body)
 		resp.Body.Close()
 		if err != nil {
 			return nil, fmt.Errorf("reading TARA redirect page: %w", err)
 		}
-		finalURL = resp.Request.URL.String()
+		finalURL = resp.Request.URL
 	}
 
-	if !strings.Contains(finalURL, "tara.ria.ee") {
-		return nil, fmt.Errorf("unexpected redirect target: %s", finalURL)
+	if finalURL.Host != "tara.ria.ee" {
+		return nil, fmt.Errorf("unexpected redirect target: %s", hostPath(finalURL))
 	}
 
 	// ------------------------------------------------------------------
@@ -350,15 +438,6 @@ func LoginWithToken(accessToken, sessionID string) *Session {
 		SessionID:     sessionID,
 		ApplicationID: "customer-portal-client",
 		Role:          "client",
-		Client: &http.Client{
-			Jar:     jar,
-			Timeout: 30 * time.Second,
-			CheckRedirect: func(req *http.Request, via []*http.Request) error {
-				if len(via) >= 20 {
-					return fmt.Errorf("stopped after %d redirects", len(via))
-				}
-				return nil
-			},
-		},
+		Client:        newHTTPClient(jar),
 	}
 }

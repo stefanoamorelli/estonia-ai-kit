@@ -65,7 +65,7 @@ Get the declaration ID from `tsd list`.
 
 ## How It Works
 
-1. **Authentication**: Smart-ID QR code login via TARA (Estonia's national authentication service), following the full OIDC redirect chain through `tara.ria.ee` back to `maasikas.emta.ee`.
+1. **Authentication**: Smart-ID QR code login via the EMTA login page, which hands over to GovSSO and TARA (Estonia's national authentication services), following the full OIDC redirect chain back to `maasikas.emta.ee`.
 
 2. **Session persistence**: Access token and HTTP cookies are stored in the OS keychain (encrypted by default). This avoids writing sensitive credentials to plain text files on disk. Subsequent commands retrieve the session from the keychain without re-authenticating.
 
